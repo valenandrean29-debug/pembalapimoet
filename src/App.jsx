@@ -47,6 +47,10 @@ function getRandomPassage() {
   return passages[Math.floor(Math.random() * passages.length)]
 }
 
+function playerStorageKey(roomCode) {
+  return `pembalap-imoet:player:${roomCode}`
+}
+
 function sampleTrackPassage(content) {
   const trackWords = content?.trim().split(/\s+/).filter(Boolean) ?? []
   if (!trackWords.length) return ''
@@ -167,6 +171,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
   const selectedIdRef = useRef(selectedId)
   selectedIdRef.current = selectedId
   const [opponent, setOpponent] = useState(null)
+  const [promotedToHost, setPromotedToHost] = useState(false)
   const [raceWinnerId, setRaceWinnerId] = useState(null)
   const [realtimeStatus, setRealtimeStatus] = useState('CONNECTING')
   const [countdownEndsAt, setCountdownEndsAt] = useState(null)
@@ -175,6 +180,9 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
   const [replayRequesterName, setReplayRequesterName] = useState('')
   const isMultiplayer = Boolean(roomInfo?.room?.room_code && roomInfo?.player?.id)
   const localPlayer = roomInfo?.player
+  const activeSeat = isMultiplayer
+    ? (localPlayer?.seat === 1 || promotedToHost ? 1 : 2)
+    : null
   const currentCharacter = characters.find((character) => character.id === selectedId) ?? characters[0]
   const words = useMemo(() => passage.split(/\s+/), [passage])
   const currentWord = words[wordIndex] ?? ''
@@ -188,11 +196,46 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
     : completedWords === words.length
   const characterPose = raceState === 'racing' ? 'running' : raceState === 'finished' ? (isLocalWinner ? 'winning' : 'losing') : 'waiting'
   const localRacePlayer = isMultiplayer
-    ? { ...localPlayer, character_id: selectedId, progress, wpm, accuracy, race_state: raceState }
+    ? { ...localPlayer, seat: activeSeat, character_id: selectedId, progress, wpm, accuracy, race_state: raceState }
     : null
-  const hostRacePlayer = localPlayer?.seat === 1 ? localRacePlayer : opponent?.seat === 1 ? opponent : null
-  const guestRacePlayer = localPlayer?.seat === 2 ? localRacePlayer : opponent?.seat === 2 ? opponent : null
-  const canStartRoomRace = !isMultiplayer || (localPlayer?.seat === 1 && opponent?.seat === 2)
+  const hostRacePlayer = activeSeat === 1 ? localRacePlayer : opponent?.seat === 1 ? opponent : null
+  const guestRacePlayer = activeSeat === 2 ? localRacePlayer : opponent?.seat === 2 ? opponent : null
+  const canStartRoomRace = !isMultiplayer || (activeSeat === 1 && opponent?.seat === 2)
+
+  useEffect(() => {
+    if (!isMultiplayer || localPlayer?.seat !== 2) {
+      setPromotedToHost(false)
+      return undefined
+    }
+    if (opponent?.seat === 1) {
+      setPromotedToHost(false)
+      return undefined
+    }
+    if (opponent?.seat === 2) return undefined
+
+    let timer
+    let cancelled = false
+    const requestPromotion = async () => {
+      const { data, error } = await supabase.functions.invoke('join-room', {
+        body: {
+          action: 'promote',
+          room_code: roomInfo.room.room_code,
+          player_id: localPlayer.id,
+        },
+      })
+      if (cancelled) return
+      if (!error && data?.player?.seat === 1) {
+        setPromotedToHost(true)
+        return
+      }
+      timer = window.setTimeout(requestPromotion, 4000)
+    }
+    timer = window.setTimeout(requestPromotion, 10000)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [isMultiplayer, localPlayer?.id, localPlayer?.seat, opponent?.player_id, opponent?.seat, roomInfo?.room?.room_code])
 
   const prepareForStart = useCallback((startsAt, nextPassage, nextTrackTitle) => {
     setPassage(nextPassage || roomInfo?.room?.track_text || getRandomPassage())
@@ -230,7 +273,9 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
         setOpponent(otherPlayer ?? null)
       })
       .on('broadcast', { event: 'player_state' }, ({ payload }) => {
-        if (payload?.player_id !== localPlayer.id) setOpponent(payload)
+        if (payload?.player_id === localPlayer.id) return
+        const activePresence = Object.values(channel.presenceState()).flat()
+        if (activePresence.some((player) => player.player_id === payload?.player_id)) setOpponent(payload)
       })
       .on('broadcast', { event: 'race_start' }, ({ payload }) => {
         if (payload?.room_code !== roomInfo.room.room_code) return
@@ -267,7 +312,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
           await channel.track({
             player_id: localPlayer.id,
             display_name: localPlayer.display_name,
-            seat: localPlayer.seat,
+            seat: activeSeat,
             character_id: selectedIdRef.current,
           })
         }
@@ -277,7 +322,37 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
       channelRef.current = null
       void supabase.removeChannel(channel)
     }
-  }, [isMultiplayer, localPlayer?.display_name, localPlayer?.id, localPlayer?.seat, prepareForStart, roomInfo?.room?.room_code])
+  }, [isMultiplayer, localPlayer?.display_name, localPlayer?.id, prepareForStart, roomInfo?.room?.room_code])
+
+  useEffect(() => {
+    const channel = channelRef.current
+    if (!isMultiplayer || !channel || realtimeStatus !== 'SUBSCRIBED') return
+
+    void channel.track({
+      player_id: localPlayer.id,
+      display_name: localPlayer.display_name,
+      seat: activeSeat,
+      character_id: selectedId,
+    })
+  }, [activeSeat, isMultiplayer, localPlayer?.display_name, localPlayer?.id, realtimeStatus, selectedId])
+
+  useEffect(() => {
+    if (!isMultiplayer || !supabase) return
+
+    const sendHeartbeat = () => {
+      void supabase.functions.invoke('join-room', {
+        body: {
+          action: 'heartbeat',
+          room_code: roomInfo.room.room_code,
+          player_id: localPlayer.id,
+        },
+      })
+    }
+
+    sendHeartbeat()
+    const timer = window.setInterval(sendHeartbeat, 10000)
+    return () => window.clearInterval(timer)
+  }, [isMultiplayer, localPlayer?.id, roomInfo?.room?.room_code])
 
   useEffect(() => {
     const channel = channelRef.current
@@ -287,7 +362,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
       const payload = {
         player_id: localPlayer.id,
         display_name: localPlayer.display_name,
-        seat: localPlayer.seat,
+        seat: activeSeat,
         character_id: selectedId,
         progress,
         wpm,
@@ -301,7 +376,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
     }, 100)
 
     return () => window.clearTimeout(timer)
-  }, [accuracy, isMultiplayer, localPlayer?.display_name, localPlayer?.id, localPlayer?.seat, progress, raceState, realtimeStatus, selectedId, wpm])
+  }, [accuracy, activeSeat, isMultiplayer, localPlayer?.display_name, localPlayer?.id, progress, raceState, realtimeStatus, selectedId, wpm])
 
   useEffect(() => {
     if (!countdownEndsAt || raceState !== 'countdown') return undefined
@@ -350,7 +425,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
           winner_id: won ? localPlayer.id : opponent?.player_id ?? null,
           ended_by: localPlayer.id,
           ended_by_name: localPlayer.display_name,
-          ended_by_seat: localPlayer.seat,
+          ended_by_seat: activeSeat,
           character_id: selectedId,
           progress,
           reason: won ? 'finish' : 'resign',
@@ -423,7 +498,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
   }
 
   async function startCountdown() {
-    if (isMultiplayer && (localPlayer?.seat !== 1 || opponent?.seat !== 2)) return
+    if (isMultiplayer && (activeSeat !== 1 || opponent?.seat !== 2)) return
 
     setShowCharacterPicker(false)
     let nextPassage = passage
@@ -463,7 +538,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
   }
 
   function requestReplay() {
-    if (!isMultiplayer || localPlayer?.seat !== 2 || replayRequested) return
+    if (!isMultiplayer || activeSeat !== 2 || replayRequested) return
     setReplayRequested(true)
     void channelRef.current?.send({
       type: 'broadcast',
@@ -550,7 +625,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
             <h1>Siap di garis mulai?</h1>
             <p className="lobby-subtitle">
               {roomInfo
-                ? `Halo, ${localPlayer.display_name}! Kamu Player ${localPlayer.seat}. Pilih karaktermu di lintasan.`
+                ? `Halo, ${localPlayer.display_name}! Kamu Player ${activeSeat}. Pilih karaktermu di lintasan.`
                 : 'Pilih teman berbulu, lalu selesaikan teks balapan dengan teliti.'}
             </p>
             {roomInfo && (
@@ -586,8 +661,8 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
             <img className="track-background" src={raceTrack} alt="Track balapan taman dengan dua jalur" />
             {isMultiplayer ? (
               <>
-                {renderRaceRunner(hostRacePlayer, 1, localPlayer?.seat === 1)}
-                {renderRaceRunner(guestRacePlayer, 2, localPlayer?.seat === 2)}
+                {renderRaceRunner(hostRacePlayer, 1, activeSeat === 1)}
+                {renderRaceRunner(guestRacePlayer, 2, activeSeat === 2)}
               </>
             ) : (
               <>
@@ -680,17 +755,17 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
 
         <div className="lobby-actions">
           {roomInfo && <button className="invite-again-button" type="button" onClick={onInviteFriend}>Undang teman</button>}
-          {raceState === 'setup' && (!isMultiplayer || localPlayer.seat === 1) && (
+          {raceState === 'setup' && (!isMultiplayer || activeSeat === 1) && (
             <button className="race-start-button" type="button" onClick={startCountdown} disabled={!canStartRoomRace || realtimeStatus !== 'SUBSCRIBED'}>
               {isMultiplayer && !canStartRoomRace ? 'Menunggu teman…' : 'Mulai balapan'} <span>→</span>
             </button>
           )}
-          {raceState === 'setup' && isMultiplayer && localPlayer.seat === 2 && <span className="lobby-note">Menunggu Player 1 memulai balapan.</span>}
+          {raceState === 'setup' && isMultiplayer && activeSeat === 2 && <span className="lobby-note">Menunggu Player 1 memulai balapan.</span>}
           {raceState === 'countdown' && <button className="race-start-button" type="button" disabled>Mulai dalam {countdown}...</button>}
           {raceState === 'racing' && <button className="race-abort-button" type="button" onClick={() => finishRace(false)}>Menyerah</button>}
-          {raceState === 'finished' && (!isMultiplayer || localPlayer.seat === 1) && <button className="race-start-button" type="button" onClick={startCountdown} disabled={!canStartRoomRace || isPreparingReplay}>{isPreparingReplay ? 'Menyiapkan track…' : <>Balapan lagi <span>↻</span></>}</button>}
-          {raceState === 'finished' && isMultiplayer && localPlayer.seat === 1 && replayRequesterName && <span className="lobby-note">{replayRequesterName} ingin balapan lagi.</span>}
-          {raceState === 'finished' && isMultiplayer && localPlayer.seat === 2 && <>
+          {raceState === 'finished' && (!isMultiplayer || activeSeat === 1) && <button className="race-start-button" type="button" onClick={startCountdown} disabled={!canStartRoomRace || isPreparingReplay}>{isPreparingReplay ? 'Menyiapkan track…' : <>Balapan lagi <span>↻</span></>}</button>}
+          {raceState === 'finished' && isMultiplayer && activeSeat === 1 && replayRequesterName && <span className="lobby-note">{replayRequesterName} ingin balapan lagi.</span>}
+          {raceState === 'finished' && isMultiplayer && activeSeat === 2 && <>
             <button className="invite-again-button" type="button" onClick={requestReplay} disabled={replayRequested}>{replayRequested ? 'Permintaan terkirim' : 'Main lagi'}</button>
             <span className="lobby-note">{replayRequested ? 'Menunggu Player 1 memulai balapan baru.' : 'Player 1 akan memulai balapan baru.'}</span>
           </>}
@@ -803,12 +878,21 @@ function App() {
 
     try {
       const isCreating = nameDialogMode === 'create'
+      const roomCode = isCreating ? '' : joinCode.trim().toUpperCase()
+      let returningPlayerId = null
+      if (!isCreating) {
+        try {
+          returningPlayerId = window.localStorage.getItem(playerStorageKey(roomCode))
+        } catch {
+          returningPlayerId = null
+        }
+      }
       const { data, error } = await supabase.functions.invoke(
         isCreating ? 'create-room' : 'join-room',
         {
           body: isCreating
             ? { display_name: cleanName }
-            : { room_code: joinCode.trim().toUpperCase(), display_name: cleanName },
+            : { room_code: roomCode, display_name: cleanName, returning_player_id: returningPlayerId },
         },
       )
 
@@ -816,6 +900,12 @@ function App() {
       if (data?.error) throw new Error(data.error)
       if (!data?.room?.room_code || !data?.player?.id) {
         throw new Error('Respons server tidak lengkap. Coba lagi.')
+      }
+
+      try {
+        window.localStorage.setItem(playerStorageKey(data.room.room_code), data.player.id)
+      } catch {
+        // Guest reconnect still works as a new seat when browser storage is unavailable.
       }
 
       setRoomInfo(data)
