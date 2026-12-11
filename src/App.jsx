@@ -207,6 +207,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
       setPromotedToHost(false)
       return undefined
     }
+    if (realtimeStatus !== 'SUBSCRIBED') return undefined
     if (opponent?.seat === 1) {
       setPromotedToHost(false)
       return undefined
@@ -230,12 +231,12 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
       }
       timer = window.setTimeout(requestPromotion, 4000)
     }
-    timer = window.setTimeout(requestPromotion, 10000)
+    timer = window.setTimeout(requestPromotion, 15000)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [isMultiplayer, localPlayer?.id, localPlayer?.seat, opponent?.player_id, opponent?.seat, roomInfo?.room?.room_code])
+  }, [isMultiplayer, localPlayer?.id, localPlayer?.seat, opponent?.player_id, opponent?.seat, realtimeStatus, roomInfo?.room?.room_code])
 
   const prepareForStart = useCallback((startsAt, nextPassage, nextTrackTitle) => {
     setPassage(nextPassage || roomInfo?.room?.track_text || getRandomPassage())
@@ -350,7 +351,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
     }
 
     sendHeartbeat()
-    const timer = window.setInterval(sendHeartbeat, 10000)
+    const timer = window.setInterval(sendHeartbeat, 5000)
     return () => window.clearInterval(timer)
   }, [isMultiplayer, localPlayer?.id, roomInfo?.room?.room_code])
 
@@ -882,7 +883,9 @@ function App() {
       let returningPlayerId = null
       if (!isCreating) {
         try {
-          returningPlayerId = window.localStorage.getItem(playerStorageKey(roomCode))
+          // sessionStorage is isolated per tab, so two racers testing in the
+          // same browser don't accidentally join with the same player ID.
+          returningPlayerId = window.sessionStorage.getItem(playerStorageKey(roomCode))
         } catch {
           returningPlayerId = null
         }
@@ -903,9 +906,9 @@ function App() {
       }
 
       try {
-        window.localStorage.setItem(playerStorageKey(data.room.room_code), data.player.id)
+        window.sessionStorage.setItem(playerStorageKey(data.room.room_code), data.player.id)
       } catch {
-        // Guest reconnect still works as a new seat when browser storage is unavailable.
+        // A guest can still join without tab storage; the server assigns a fresh seat.
       }
 
       setRoomInfo(data)

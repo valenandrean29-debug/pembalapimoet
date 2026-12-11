@@ -183,7 +183,7 @@ begin
   where room_id = v_room.id and seat = 1
   for update;
 
-  if found and v_host.last_seen_at >= now() - interval '8 seconds' then
+  if found and v_host.last_seen_at >= now() - interval '12 seconds' then
     raise exception 'PLAYER_1_STILL_ACTIVE';
   end if;
 
