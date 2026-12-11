@@ -102,11 +102,8 @@ function SiteHeader({ onBack, lobby = false }) {
       ) : (
         <nav className="main-nav" aria-label="Navigasi utama">
           <span className="nav-item nav-item--active">Beranda</span>
-          <span className="nav-item">Cara Bermain</span>
-          <span className="nav-item">Track</span>
         </nav>
       )}
-      {!lobby && <button className="login-button" type="button">Masuk</button>}
     </header>
   )
 }
