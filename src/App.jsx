@@ -47,6 +47,35 @@ function getRandomPassage() {
   return passages[Math.floor(Math.random() * passages.length)]
 }
 
+function sampleTrackPassage(content) {
+  const trackWords = content?.trim().split(/\s+/).filter(Boolean) ?? []
+  if (!trackWords.length) return ''
+  const excerptLength = Math.min(50, trackWords.length)
+  const maxStart = Math.max(0, trackWords.length - excerptLength)
+  const start = Math.floor(Math.random() * (maxStart + 1))
+  return trackWords.slice(start, start + excerptLength).join(' ')
+}
+
+async function getFreshRaceTrack(previousPassage) {
+  if (isSupabaseConfigured && supabase) {
+    const { data, error } = await supabase
+      .from('race_tracks')
+      .select('title, content')
+      .eq('is_active', true)
+
+    if (!error && data?.length) {
+      const options = data
+        .map((track) => ({ title: track.title, text: sampleTrackPassage(track.content) }))
+        .filter((track) => track.text && track.text !== previousPassage)
+      if (options.length) return options[Math.floor(Math.random() * options.length)]
+    }
+  }
+
+  const alternatives = passages.filter((text) => text !== previousPassage)
+  const text = alternatives.length ? alternatives[Math.floor(Math.random() * alternatives.length)] : getRandomPassage()
+  return { title: 'Taman Ceria', text }
+}
+
 function PawMark() {
   return (
     <svg className="brand-paw" viewBox="0 0 56 56" aria-hidden="true" shapeRendering="crispEdges">
@@ -126,6 +155,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
   const [raceState, setRaceState] = useState('setup')
   const [countdown, setCountdown] = useState(5)
   const [passage, setPassage] = useState(() => roomInfo?.room?.track_text || getRandomPassage())
+  const [raceTrackTitle, setRaceTrackTitle] = useState(() => roomInfo?.room?.track_title || 'Taman Ceria')
   const [wordIndex, setWordIndex] = useState(0)
   const [typedWord, setTypedWord] = useState('')
   const [completedWords, setCompletedWords] = useState(0)
@@ -143,6 +173,9 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
   const [raceWinnerId, setRaceWinnerId] = useState(null)
   const [realtimeStatus, setRealtimeStatus] = useState('CONNECTING')
   const [countdownEndsAt, setCountdownEndsAt] = useState(null)
+  const [isPreparingReplay, setIsPreparingReplay] = useState(false)
+  const [replayRequested, setReplayRequested] = useState(false)
+  const [replayRequesterName, setReplayRequesterName] = useState('')
   const isMultiplayer = Boolean(roomInfo?.room?.room_code && roomInfo?.player?.id)
   const localPlayer = roomInfo?.player
   const currentCharacter = characters.find((character) => character.id === selectedId) ?? characters[0]
@@ -164,8 +197,9 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
   const guestRacePlayer = localPlayer?.seat === 2 ? localRacePlayer : opponent?.seat === 2 ? opponent : null
   const canStartRoomRace = !isMultiplayer || (localPlayer?.seat === 1 && opponent?.seat === 2)
 
-  const prepareForStart = useCallback((startsAt) => {
-    setPassage(roomInfo?.room?.track_text || getRandomPassage())
+  const prepareForStart = useCallback((startsAt, nextPassage, nextTrackTitle) => {
+    setPassage(nextPassage || roomInfo?.room?.track_text || getRandomPassage())
+    setRaceTrackTitle(nextTrackTitle || roomInfo?.room?.track_title || 'Taman Ceria')
     setWordIndex(0)
     setTypedWord('')
     setCompletedWords(0)
@@ -205,23 +239,30 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
         if (payload?.room_code !== roomInfo.room.room_code) return
         const startsAt = Date.parse(payload.starts_at)
         if (!Number.isFinite(startsAt)) return
-        prepareForStart(startsAt)
+        prepareForStart(startsAt, payload.track_text, payload.track_title)
       })
       .on('broadcast', { event: 'race_finished' }, ({ payload }) => {
-        if (payload?.room_code !== roomInfo.room.room_code || payload?.winner_id === localPlayer.id) return
+        if (payload?.room_code !== roomInfo.room.room_code) return
         setRaceWinnerId(payload.winner_id)
         setOpponent({
-          player_id: payload.winner_id,
-          display_name: payload.winner_name,
-          seat: payload.winner_seat,
+          player_id: payload.ended_by,
+          display_name: payload.ended_by_name,
+          seat: payload.ended_by_seat,
           character_id: payload.character_id,
-          progress: 1,
+          progress: payload.winner_id === payload.ended_by ? 1 : payload.progress,
           race_state: 'finished',
           wpm: payload.wpm,
           accuracy: payload.accuracy,
         })
-        setFeedback(`${payload.winner_name} lebih dulu mencapai garis akhir!`)
+        if (payload.winner_id === localPlayer.id) setCompletedWords(payload.word_count ?? words.length)
+        setFeedback(payload.reason === 'resign'
+          ? (payload.winner_id === localPlayer.id ? `${payload.ended_by_name} menyerah. Kamu menang!` : 'Kamu menyerah. Balapan bisa dimulai lagi oleh Player 1.')
+          : `${payload.ended_by_name} lebih dulu mencapai garis akhir!`)
         setRaceState('finished')
+      })
+      .on('broadcast', { event: 'replay_request' }, ({ payload }) => {
+        if (payload?.room_code !== roomInfo.room.room_code || payload?.player_id === localPlayer.id) return
+        setReplayRequesterName(payload.display_name || 'Teman')
       })
       .subscribe(async (status) => {
         setRealtimeStatus(status)
@@ -294,45 +335,33 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
     if (raceState === 'racing') inputRef.current?.focus()
   }, [raceState])
 
-  function resetRace() {
-    setPassage(roomInfo?.room?.track_text || getRandomPassage())
-    setWordIndex(0)
-    setTypedWord('')
-    setCompletedWords(0)
-    setCorrectKeys(0)
-    setTotalKeys(0)
-    setStartTime(null)
-    setElapsedMs(0)
-    setFeedback('')
-    setCountdown(5)
-    setCountdownEndsAt(null)
-    setRaceWinnerId(null)
-    setRaceState('setup')
-  }
-
   function finishRace(won) {
     if (startTime) setElapsedMs(Date.now() - startTime)
     if (won) {
       setRaceWinnerId(localPlayer?.id ?? null)
       setFeedback('Yeay, semua kata berhasil diketik!')
-      if (isMultiplayer) {
-        void channelRef.current?.send({
-          type: 'broadcast',
-          event: 'race_finished',
-          payload: {
-            room_code: roomInfo.room.room_code,
-            winner_id: localPlayer.id,
-            winner_name: localPlayer.display_name,
-            winner_seat: localPlayer.seat,
-            character_id: selectedId,
-            wpm,
-            accuracy,
-          },
-        })
-      }
     } else {
-      setRaceWinnerId(null)
+      setRaceWinnerId(isMultiplayer ? opponent?.player_id ?? null : null)
       setFeedback('Balapan dihentikan. Coba lagi kapan saja!')
+    }
+    if (isMultiplayer) {
+      void channelRef.current?.send({
+        type: 'broadcast',
+        event: 'race_finished',
+        payload: {
+          room_code: roomInfo.room.room_code,
+          winner_id: won ? localPlayer.id : opponent?.player_id ?? null,
+          ended_by: localPlayer.id,
+          ended_by_name: localPlayer.display_name,
+          ended_by_seat: localPlayer.seat,
+          character_id: selectedId,
+          progress,
+          reason: won ? 'finish' : 'resign',
+          word_count: words.length,
+          wpm,
+          accuracy,
+        },
+      })
     }
     setRaceState('finished')
   }
@@ -396,10 +425,26 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
     setTypedWord(value)
   }
 
-  function startCountdown() {
+  async function startCountdown() {
     if (isMultiplayer && (localPlayer?.seat !== 1 || opponent?.seat !== 2)) return
 
     setShowCharacterPicker(false)
+    let nextPassage = passage
+    let nextTrackTitle = raceTrackTitle
+    if (raceState === 'finished') {
+      setIsPreparingReplay(true)
+      try {
+        const freshTrack = await getFreshRaceTrack(passage)
+        nextPassage = freshTrack.text
+        nextTrackTitle = freshTrack.title
+      } catch (error) {
+        console.error('Gagal mengambil track baru:', error)
+        nextPassage = getRandomPassage()
+        nextTrackTitle = 'Taman Ceria'
+      } finally {
+        setIsPreparingReplay(false)
+      }
+    }
     const startsAt = Date.now() + 5000
 
     if (isMultiplayer) {
@@ -409,18 +454,35 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
         payload: {
           room_code: roomInfo.room.room_code,
           starts_at: new Date(startsAt).toISOString(),
+          track_text: nextPassage,
+          track_title: nextTrackTitle,
         },
       })
     }
 
-    prepareForStart(startsAt)
+    setReplayRequested(false)
+    setReplayRequesterName('')
+    prepareForStart(startsAt, nextPassage, nextTrackTitle)
+  }
+
+  function requestReplay() {
+    if (!isMultiplayer || localPlayer?.seat !== 2 || replayRequested) return
+    setReplayRequested(true)
+    void channelRef.current?.send({
+      type: 'broadcast',
+      event: 'replay_request',
+      payload: {
+        room_code: roomInfo.room.room_code,
+        player_id: localPlayer.id,
+        display_name: localPlayer.display_name,
+      },
+    })
   }
 
   function handleCharacterSelect(id) {
     if ((raceState !== 'setup' && raceState !== 'finished') || !id) return
     setSelectedId(id)
     setShowCharacterPicker(false)
-    if (raceState === 'finished') resetRace()
   }
 
   function renderPassage() {
@@ -513,7 +575,7 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
 
         <section className={`track-panel${raceState === 'racing' ? ' track-panel--racing' : ''}`} aria-label="Lintasan balapan">
           <div className="track-topline">
-            <div className="track-name"><span className="track-status-dot" /> {roomInfo?.room?.track_title || 'Taman Ceria'} <span className="track-difficulty">{roomInfo ? `Room ${roomInfo.room.room_code}` : 'Santai'}</span></div>
+            <div className="track-name"><span className="track-status-dot" /> {raceTrackTitle} <span className="track-difficulty">{roomInfo ? `Room ${roomInfo.room.room_code}` : 'Santai'}</span></div>
             <div className="track-progress-label">{completedWords} / {words.length} kata</div>
           </div>
           <div
@@ -629,9 +691,12 @@ function RaceLobby({ onBack, roomInfo, onInviteFriend }) {
           {raceState === 'setup' && isMultiplayer && localPlayer.seat === 2 && <span className="lobby-note">Menunggu Player 1 memulai balapan.</span>}
           {raceState === 'countdown' && <button className="race-start-button" type="button" disabled>Mulai dalam {countdown}...</button>}
           {raceState === 'racing' && <button className="race-abort-button" type="button" onClick={() => finishRace(false)}>Menyerah</button>}
-          {raceState === 'finished' && (!isMultiplayer || localPlayer.seat === 1) && <button className="race-start-button" type="button" onClick={startCountdown} disabled={!canStartRoomRace}>Balapan lagi <span>↻</span></button>}
-          {raceState === 'finished' && isMultiplayer && localPlayer.seat === 2 && <span className="lobby-note">Menunggu Player 1 memulai ulang balapan.</span>}
-          <span className="lobby-note">Teks acak · minimal 50 kata</span>
+          {raceState === 'finished' && (!isMultiplayer || localPlayer.seat === 1) && <button className="race-start-button" type="button" onClick={startCountdown} disabled={!canStartRoomRace || isPreparingReplay}>{isPreparingReplay ? 'Menyiapkan track…' : <>Balapan lagi <span>↻</span></>}</button>}
+          {raceState === 'finished' && isMultiplayer && localPlayer.seat === 1 && replayRequesterName && <span className="lobby-note">{replayRequesterName} ingin balapan lagi.</span>}
+          {raceState === 'finished' && isMultiplayer && localPlayer.seat === 2 && <>
+            <button className="invite-again-button" type="button" onClick={requestReplay} disabled={replayRequested}>{replayRequested ? 'Permintaan terkirim' : 'Main lagi'}</button>
+            <span className="lobby-note">{replayRequested ? 'Menunggu Player 1 memulai balapan baru.' : 'Player 1 akan memulai balapan baru.'}</span>
+          </>}
         </div>
       </section>
     </main>
@@ -695,7 +760,7 @@ function App() {
       return
     }
     if (wordCount < 50) {
-      setTrackError('Masukkan minimal 50 kata agar track dapat digunakan untuk balapan.')
+      setTrackError('Teks track terlalu pendek untuk balapan. Tambahkan lirik lagi.')
       return
     }
     if (!isSupabaseConfigured) {
@@ -806,7 +871,7 @@ function App() {
               <>
                 <p className="modal-kicker">PEMBALAPIMOET · TRACK CUSTOM</p>
                 <h2 id="track-modal-title">Buat track dari lirikmu</h2>
-                <p>Tambahkan judul dan teks berisi minimal 50 kata. Track yang tersimpan bisa dipilih acak saat room dibuat.</p>
+                <p>Tambahkan judul dan lirik pilihanmu. Track aktif bisa dipilih secara acak saat room dibuat.</p>
                 <form className="track-form" onSubmit={submitTrack}>
                   <label htmlFor="track-title">Judul track</label>
                   <input
@@ -820,7 +885,7 @@ function App() {
                   />
                   <div className="track-lyrics-label-row">
                     <label htmlFor="track-lyrics">Lirik atau teks</label>
-                    <span className={lyricWordCount < 50 ? 'track-word-count track-word-count--short' : 'track-word-count'}>{lyricWordCount} / minimal 50 kata</span>
+                    <span className={lyricWordCount < 50 ? 'track-word-count track-word-count--short' : 'track-word-count'}>{lyricWordCount} kata</span>
                   </div>
                   <textarea
                     id="track-lyrics"
@@ -831,7 +896,7 @@ function App() {
                     placeholder="Tempel teks yang ingin digunakan untuk balapan…"
                     required
                   />
-                  <p className="track-form-hint">Gunakan teks yang kamu miliki atau punya izin untuk digunakan.</p>
+                  <p className="track-form-hint">Gunakan lagu yang kamu miliki atau yang penggunaannya sudah mendapat izin.</p>
                   {trackError && <p className="modal-error" role="alert">{trackError}</p>}
                   <div className="modal-actions">
                     <button className="modal-secondary-button" type="button" onClick={() => setTrackFormOpen(false)} disabled={isSavingTrack}>Batal</button>

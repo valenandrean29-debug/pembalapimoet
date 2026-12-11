@@ -69,7 +69,7 @@ Deno.serve(async (req) => {
     const wordCount = content.split(/\s+/).filter(Boolean).length;
     if (wordCount < 50) {
       return jsonResponse(
-        { error: "Track harus berisi minimal 50 kata." },
+        { error: "Teks track terlalu pendek untuk balapan. Tambahkan lirik lagi." },
         400,
       );
     }
